@@ -19,9 +19,11 @@ import (
 	xlua "github.com/xtls/xray-core/common/lua"
 	"github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/transport/internet"
+	"github.com/xtls/xray-core/transport/internet/finalmask/borrow"
 	"github.com/xtls/xray-core/transport/internet/finalmask/filter"
 	"github.com/xtls/xray-core/transport/internet/finalmask/fragment"
 	"github.com/xtls/xray-core/transport/internet/finalmask/header/custom"
+	"github.com/xtls/xray-core/transport/internet/finalmask/merge"
 	"github.com/xtls/xray-core/transport/internet/finalmask/mkcp/aes128gcm"
 	"github.com/xtls/xray-core/transport/internet/finalmask/mkcp/header"
 	"github.com/xtls/xray-core/transport/internet/finalmask/mkcp/original"
@@ -79,6 +81,8 @@ var (
 		"filter":        func() interface{} { return new(Filter) },
 		"header-custom": func() interface{} { return new(HeaderCustomTCP) },
 		"fragment":      func() interface{} { return new(FragmentMask) },
+		"borrow":        func() interface{} { return new(BorrowMask) },
+		"merge":         func() interface{} { return new(MergeMask) },
 		"sudoku":        func() interface{} { return new(Sudoku) },
 		"xmc":           func() interface{} { return new(XMC) },
 	}, "type", "settings")
@@ -318,6 +322,37 @@ func (c *FragmentMask) Build() (proto.Message, error) {
 	config.MaxSplitMax = int64(c.MaxSplit.To)
 
 	return config, nil
+}
+
+type BorrowMask struct {
+	BorrowBytesHex string `json:"borrowBytesHex"`
+}
+
+func (c *BorrowMask) Build() (proto.Message, error) {
+	bb, err := hex.DecodeString(c.BorrowBytesHex)
+	if err != nil {
+		return nil, errors.New("invalid borrowBytesHex").Base(err)
+	}
+	if len(bb) == 0 {
+		return nil, errors.New("borrowBytesHex can't be empty")
+	}
+	return &borrow.Config{
+		BorrowBytes: bb,
+	}, nil
+}
+
+type MergeMask struct {
+	Times    int32 `json:"times"`
+	DelayMs  int32 `json:"delayMs"`
+	MaxBytes int32 `json:"maxBytes"`
+}
+
+func (c *MergeMask) Build() (proto.Message, error) {
+	return &merge.Config{
+		Times:    c.Times,
+		DelayMs:  c.DelayMs,
+		MaxBytes: c.MaxBytes,
+	}, nil
 }
 
 type NoiseItem struct {
@@ -836,6 +871,7 @@ type XDNSDomain struct {
 	LabelLimit int32    `json:"labelLimit"`
 	Types      []int32  `json:"types"`
 	Edns0      int32    `json:"edns0"`
+	Alphabet   string   `json:"alphabet"`
 }
 
 type XDNSResolver struct {
@@ -862,7 +898,7 @@ func (c *XDNS) Build() (proto.Message, error) {
 			c.Domains[i].LabelLimit = 63
 		}
 		for j := range c.Domains[i].Names {
-			domain, err := xdns.NewDomain(c.Domains[i].Names[j], int(c.Domains[i].LenLimit), int(c.Domains[i].LabelLimit), []uint16{1, 5, 16, 28}, uint16(c.Domains[i].Edns0))
+			domain, err := xdns.NewDomain(c.Domains[i].Names[j], int(c.Domains[i].LenLimit), int(c.Domains[i].LabelLimit), []uint16{1, 5, 16, 28}, uint16(c.Domains[i].Edns0), c.Domains[i].Alphabet)
 			if err != nil {
 				return nil, err
 			}
@@ -873,6 +909,7 @@ func (c *XDNS) Build() (proto.Message, error) {
 				LabelLimit: c.Domains[i].LabelLimit,
 				Types:      c.Domains[i].Types,
 				Edns0:      c.Domains[i].Edns0,
+				Alphabet:   c.Domains[i].Alphabet,
 			})
 		}
 	}
@@ -1302,6 +1339,10 @@ func (config *QuicParamsConfig) Build() (proto.Message, error) {
 
 type FinalMask struct {
 	Tcp        []Mask            `json:"tcp"`
+	Tcp4       []Mask            `json:"tcp4"`
+	Tcp6       []Mask            `json:"tcp6"`
 	Udp        []Mask            `json:"udp"`
+	Udp4       []Mask            `json:"udp4"`
+	Udp6       []Mask            `json:"udp6"`
 	QuicParams *QuicParamsConfig `json:"quicParams"`
 }

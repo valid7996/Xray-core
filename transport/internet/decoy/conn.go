@@ -1,0 +1,276 @@
+//go:build linux || windows
+
+package decoy
+
+import (
+	"bytes"
+	"context"
+	gonet "net"
+	"slices"
+	"syscall"
+	"time"
+
+	"github.com/xtls/xray-core/common/errors"
+	"github.com/xtls/xray-core/common/net"
+)
+
+var decoyVerdictWait = 3 * time.Second
+
+var ttls = newTTLCache()
+
+const (
+	decoyQueueWait  = time.Second
+	decoyPoll       = time.Millisecond
+	decoyAckWait    = 5 * time.Second
+	decoySettle     = 30 * time.Millisecond
+	decoySettleMost = 500 * time.Millisecond
+	hopLast         = 30
+	hopWait         = 500 * time.Millisecond
+	hopWaitMost     = 2500 * time.Millisecond
+)
+
+var hopCoarse = []int{4, 8, 12, 16, 20, 24}
+
+var ipOptionNops = []byte{1, 1, 1, 1}
+
+func (c *decoyConn) TcpMaskConn() {}
+
+func (c *decoyConn) SetDecoyHello(hello func(name string, below int) []byte) { c.opt.hello = hello }
+
+func (c *decoyConn) RawConn() net.Conn { return c.Conn }
+
+func (c *decoyConn) SyscallConn() (syscall.RawConn, error) { return c.raw, nil }
+
+func (c *decoyConn) Write(p []byte) (int, error) {
+	if c.phase.CompareAndSwap(0, 1) {
+		return c.spoof(p, 0, true)
+	}
+	// the second ClientHello, after a HelloRetryRequest
+	if c.phase.Load() == 1 && !isChangeCipherSpec(p) {
+		c.phase.Store(2)
+		if at := secondHelloAt(p); at >= 0 {
+			return c.spoof(p, at, false)
+		}
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *decoyConn) unchanged(p []byte, why string) (int, error) {
+	if c.opt.strict {
+		c.Conn.Close()
+		// the caller often logs only the read side's "use of closed network connection"
+		errors.LogWarning(c.ctx, "Decoy222 strict: closed the connection to ", c.addr, ", ", why)
+		return 0, errors.New("Decoy222 strict: closed the connection to ", c.addr, ", ", why)
+	}
+	Count("unchanged")
+	errors.LogWarning(c.ctx, "Decoy222: sent unchanged to ", c.addr, ", ", why)
+	return c.Conn.Write(p)
+}
+
+// A TLS 1.3 ServerHello echoes the session ID of the ClientHello it answers. A TLS 1.2
+// server picks its own, so only the decoy's ID proves anything.
+func (c *decoyConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		if sid := c.sid.Swap(nil); sid != nil && bytes.Equal(helloSessionID(p[:n]), *sid) {
+			c.reportReached()
+		}
+	}
+	return n, err
+}
+
+func (c *decoyConn) pickDrop() (decoyDrop, bool) {
+	if c.opt.drop.kind != dropAuto {
+		return c.opt.drop, c.usable(c.opt.drop)
+	}
+	ttl := c.autoTTL()
+	for range 2 {
+		if ttl > 0 && ttls.works(c.key, dropTTL) {
+			return decoyDrop{kind: dropTTL, ttl: ttl}, true
+		}
+		for kind := dropTTL + 1; kind < dropKinds; kind++ {
+			if d := (decoyDrop{kind: kind}); c.usable(d) && ttls.works(c.key, kind) {
+				return d, true
+			}
+		}
+		ttls.forgive(c.key)
+	}
+	return decoyDrop{}, false
+}
+
+// silentWait is how long the server may stay silent before the decoy counts as lost: a
+// firewall that did not see it first lets nothing through. rttUs is 0 when it was not measured,
+// the line may be slower than a second then.
+func silentWait(rttUs uint32) time.Duration {
+	if rttUs == 0 {
+		return 3 * time.Second
+	}
+	return max(time.Second, 4*time.Duration(rttUs)*time.Microsecond)
+}
+
+// giveUp closes the connection after silentWait: a new one is faster than waiting for it.
+func (c *decoyConn) giveUp() {
+	c.reported.Store(true)
+	Count("noreply")
+	errors.LogWarning(c.ctx, "Decoy222: closed the connection to ", c.addr, ", no answer after the decoy sent with ", c.drop)
+	ttls.failed(c.key, c.drop)
+	c.Close()
+}
+
+func ttlSockopt(ipv6 bool) (level, opt int) {
+	if ipv6 {
+		return syscall.IPPROTO_IPV6, syscall.IPV6_UNICAST_HOPS
+	}
+	return syscall.IPPROTO_IP, syscall.IP_TTL
+}
+
+// autoTTL measures how far the server is and stays ttlMargin below.
+func (c *decoyConn) autoTTL() int {
+	return ttls.decoyTTL(c.key, func(near int) int {
+		hop := measureHop(c.ctx, c.raw, c.LocalAddr(), c.addr, c.controllers, near)
+		errors.LogDebug(c.ctx, "Decoy222: hop ", hop, " for ", c.addr)
+		return hop
+	})
+}
+
+func MeasureHop(ctx context.Context, conn net.Conn) int {
+	sc, ok := conn.(syscall.Conn)
+	addr, isTCP := conn.RemoteAddr().(*net.TCPAddr)
+	if !ok || !isTCP {
+		return -1
+	}
+	raw, err := sc.SyscallConn()
+	if err != nil {
+		return -1
+	}
+	return measureHop(ctx, raw, conn.LocalAddr(), addr, nil, 0)
+}
+
+// measureHop returns the lowest TTL whose SYN completes, 0 when none does, -1 when the real
+// socket is closed already. The probes leave from its local IP to take its route.
+func measureHop(ctx context.Context, raw syscall.RawConn, local net.Addr, remote *net.TCPAddr, controllers []Controller, near int) int {
+	rttUs, prepare, err := hopRoute(ctx, raw, remote.IP.To4() == nil)
+	if err != nil {
+		return -1
+	}
+	d := gonet.Dialer{KeepAlive: -1}
+	if la, ok := local.(*net.TCPAddr); ok {
+		d.LocalAddr = &gonet.TCPAddr{IP: la.IP, Zone: la.Zone}
+	}
+	rtt := time.Duration(rttUs) * time.Microsecond
+	if rtt == 0 {
+		// the check of near would wait hopWaitMost for a server that is farther
+		near = 0
+	}
+	dial := func(ctx context.Context, ttl int) bool {
+		d := d
+		d.Control = func(network, address string, rc syscall.RawConn) error {
+			for _, ctl := range controllers {
+				if err := ctl(network, address, rc); err != nil {
+					return err
+				}
+			}
+			var err error
+			if cerr := rc.Control(func(fd uintptr) { err = prepare(fd, ttl) }); cerr != nil {
+				return cerr
+			}
+			return err
+		}
+		conn, err := d.DialContext(ctx, "tcp", remote.String())
+		if err != nil {
+			return false
+		}
+		// linger 0: a reset, so no probe stays half open at the server or in TIME_WAIT
+		_ = conn.(*gonet.TCPConn).SetLinger(0)
+		conn.Close()
+		return true
+	}
+	return searchHop(near, func(ttls []int) int { return hopRound(context.WithoutCancel(ctx), rtt, ttls, dial) })
+}
+
+// searchHop finds the lowest TTL that completes: a coarse round, then the TTLs up to its
+// answer. round gives the lowest TTL of its list that connected, 0 when none did. Most servers
+// are as far as the last one, near, and one round of three probes confirms that. One probe lost
+// never gives a decoy that reaches the server.
+func searchHop(near int, round func(ttls []int) int) int {
+	coarse, hop := slices.Clone(hopCoarse), 0
+	if low := near - ttlMargin; low > 0 {
+		if hop = round([]int{low, low, near + 1}); hop == near+1 {
+			return near
+		}
+		// this one is nearer if low connected, else farther
+		coarse = slices.DeleteFunc(coarse, func(ttl int) bool { return (ttl < low) != (hop == low) })
+	}
+	if found := round(coarse); found > 0 {
+		hop = found
+	}
+	if hop == 0 {
+		hop = round([]int{hopLast})
+	}
+	for hop > 0 {
+		below := 0
+		for _, ttl := range hopCoarse {
+			if ttl < hop {
+				below = ttl
+			}
+		}
+		// both ends go out again: below connects if its probe was lost before
+		var fine []int
+		for ttl := max(below, ttlNearest-1); ttl <= hop; ttl++ {
+			fine = append(fine, ttl)
+		}
+		switch found := round(fine); {
+		case found == 0:
+			// not even hop came back, so this round is lost: the decoy takes below
+			return below + ttlMargin
+		case found > below:
+			return found
+		}
+		hop = below
+	}
+	return 0
+}
+
+// hopTime is how long a round lasts: a probe completes one round trip after it left.
+func hopTime(rtt time.Duration) time.Duration {
+	return min(max(hopWait, 2*rtt+100*time.Millisecond), hopWaitMost)
+}
+
+// hopRound dials once with each TTL, all at the same time, and returns the lowest that connected.
+// A probe that dies on the way gets no answer, so a round takes all of hopTime: a late answer looks
+// the same until it comes, and a low TTL missed gives a decoy that reaches the server. rtt is 0 when
+// it was not measured: the first answer tells it then, and may take hopWaitMost.
+func hopRound(ctx context.Context, rtt time.Duration, ttls []int, dial func(ctx context.Context, ttl int) bool) int {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	start, wait := time.Now(), hopWaitMost
+	if rtt > 0 {
+		wait = hopTime(rtt)
+	}
+	end := time.AfterFunc(wait, cancel)
+	defer end.Stop()
+	got := make(chan int, len(ttls))
+	for _, ttl := range ttls {
+		go func() {
+			if !dial(ctx, ttl) {
+				ttl = 0
+			}
+			got <- ttl
+		}()
+	}
+	hop := 0
+	for range ttls {
+		ttl := <-got
+		if ttl == 0 {
+			continue
+		}
+		if rtt == 0 {
+			rtt = time.Since(start)
+			end.Reset(hopTime(rtt) - rtt)
+		}
+		if hop == 0 || ttl < hop {
+			hop = ttl
+		}
+	}
+	return hop
+}
